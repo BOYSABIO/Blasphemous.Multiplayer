@@ -1,4 +1,6 @@
-﻿using Blasphemous.Multiplayer.Common.Enums;
+﻿using Blasphemous.Multiplayer.Common;
+using Blasphemous.Multiplayer.Common.Enums;
+using Blasphemous.Multiplayer.Common.Networking;
 using Blasphemous.Multiplayer.Server.Models;
 using SimpleTCP;
 using System;
@@ -17,6 +19,24 @@ public class Server
     private Dictionary<string, PlayerInfo> connectedPlayers;
     /// <summary>Preferred enemy-AI host — first accepted connection (server operator if they join first).</summary>
     private string _sessionEnemyHostName = string.Empty;
+    /// <summary>Per-connection TCP frame carry buffer (TCP does not preserve message boundaries).</summary>
+    private readonly Dictionary<string, List<byte>> _receiveBuffers = new();
+    /// <summary>Elected scene host per "room|scene" key.</summary>
+    private readonly Dictionary<string, SceneHostState> _sceneHosts = new();
+    /// <summary>Persisted enemy deaths per "room|scene" — replayed on host migration.</summary>
+    private readonly Dictionary<string, List<SceneDeathRecord>> _sceneDeaths = new();
+
+    private struct SceneHostState
+    {
+        public string HostName;
+        public uint Term;
+    }
+
+    private struct SceneDeathRecord
+    {
+        public int NetId;
+        public byte[] Body;
+    }
 
     public Server(int maxPlayers, string password)
     {
@@ -58,6 +78,9 @@ public class Server
 
         connectedPlayers = new Dictionary<string, PlayerInfo>();
         _sessionEnemyHostName = string.Empty;
+        _receiveBuffers.Clear();
+        _sceneHosts.Clear();
+        _sceneDeaths.Clear();
         return true;
     }
 
@@ -65,13 +88,9 @@ public class Server
     {
         if (data != null && data.Length > 0)
         {
-            List<byte> list = new List<byte>(BitConverter.GetBytes((ushort)data.Length));
-            list.Add((byte)dataType);
-            list.AddRange(data);
-
             try
             {
-                server.Send(ip, list.ToArray());
+                server.Send(ip, FrameCodec.Wrap((byte)dataType, data));
             }
             catch (Exception)
             {
@@ -83,21 +102,16 @@ public class Server
     // Data should be formatted as length length type data
     private void Receive(object sender, DataReceivedEventArgs e)
     {
-        int startIdx = 0;
-        while (startIdx < e.data.Length - 3)
+        if (!_receiveBuffers.TryGetValue(e.ip, out List<byte> carry))
         {
-            ushort length = BitConverter.ToUInt16(e.data, startIdx);
-            NetworkType type = (NetworkType)e.data[startIdx + 2];
-            byte[] messageData = e.data[(startIdx + 3)..(startIdx + 3 + length)];
-
-            //Logger.Info($"Received {type} packet: {length} bytes");
-            processDataReceived(type, messageData);
-            startIdx += 3 + length;
+            carry = new List<byte>();
+            _receiveBuffers[e.ip] = carry;
         }
-        if (startIdx != e.data.Length)
-            Logger.Error("Received data was formatted incorrectly");
 
-        // Determines which received function to call based on the type
+        var frames = FrameCodec.Drain(e.data, carry, msg => Logger.Error(msg));
+        foreach (var frame in frames)
+            processDataReceived((NetworkType)frame.Type, frame.Payload);
+
         void processDataReceived(NetworkType type, byte[] data)
         {
             switch (type)
@@ -114,13 +128,18 @@ public class Server
                 case NetworkType.Attack:        receivePlayerAttack(e.ip, data); break;
                 case NetworkType.Effect:        receivePlayerEffect(e.ip, data); break;
                 case NetworkType.Ping:          ReceivePing(e.ip, data); break;
-                case NetworkType.EnemySnapshot: ReceiveEnemyRelay(e.ip, data, NetworkType.EnemySnapshot); break;
-                case NetworkType.EnemyState:    ReceiveEnemyRelay(e.ip, data, NetworkType.EnemyState); break;
-                case NetworkType.EnemyDamage:   ReceiveEnemyRelay(e.ip, data, NetworkType.EnemyDamage); break;
-                case NetworkType.EnemyDeath:    ReceiveEnemyRelay(e.ip, data, NetworkType.EnemyDeath); break;
-                case NetworkType.EnemySyncRequest: ReceiveEnemyRelay(e.ip, data, NetworkType.EnemySyncRequest); break;
-                case NetworkType.EnemyPlayerHit: ReceiveEnemyRelay(e.ip, data, NetworkType.EnemyPlayerHit); break;
+                case NetworkType.EnemySnapshot: ReceiveEnemyAuthorityRelay(e.ip, data, NetworkType.EnemySnapshot); break;
+                case NetworkType.EnemyState:    ReceiveEnemyAuthorityRelay(e.ip, data, NetworkType.EnemyState); break;
+                case NetworkType.EnemyDamage:   ReceiveEnemyDamageRelay(e.ip, data); break;
+                case NetworkType.EnemyDeath:    ReceiveEnemyDeathRelay(e.ip, data); break;
+                case NetworkType.EnemySyncRequest: ReceiveEnemySyncRequestRelay(e.ip, data); break;
+                case NetworkType.EnemyPlayerHit: ReceiveEnemyAuthorityRelay(e.ip, data, NetworkType.EnemyPlayerHit); break;
                 case NetworkType.SessionEnemyHost: break; // server → clients only
+                case NetworkType.SceneEnemyHost: break; // server → clients only
+                case NetworkType.EnemyParried: ReceiveEnemyParriedRelay(e.ip, data); break;
+                case NetworkType.EnemySyncDone: ReceiveEnemyAuthorityRelay(e.ip, data, NetworkType.EnemySyncDone); break;
+                case NetworkType.EnemyExecuted: ReceiveEnemyExecutedRelay(e.ip, data); break;
+                case NetworkType.PlayerExecutionAnim: ReceivePlayerExecutionAnimRelay(e.ip, data); break;
                 default:
                     Logger.Error($"Data type '{type}' is not valid"); break;
             }
@@ -138,13 +157,19 @@ public class Server
 
         // Make sure this client was actually connected, not just rejected from server
         if (!connectedPlayers.ContainsKey(e.ip))
+        {
+            _receiveBuffers.Remove(e.ip);
             return;
+        }
 
         string leavingName = connectedPlayers[e.ip].name;
+        string leavingRoom = connectedPlayers[e.ip].room;
+        string leavingScene = connectedPlayers[e.ip].sceneName;
 
         // Send that this player has disconnected & remove them
         sendPlayerConnection(e.ip, false);
         connectedPlayers.Remove(e.ip);
+        _receiveBuffers.Remove(e.ip);
         Core.removeUnusedGameData(connectedPlayers);
 
         if (leavingName == _sessionEnemyHostName)
@@ -155,6 +180,8 @@ public class Server
             BroadcastSessionEnemyHost();
             Logger.Info($"Session enemy host left → now '{_sessionEnemyHostName}'");
         }
+
+        RecalculateSceneHost(leavingRoom, leavingScene);
     }
 
     private PlayerInfo getCurrentPlayer(string ip)
@@ -298,9 +325,13 @@ public class Server
     private void receivePlayerEnterScene(string playerIp, byte[] data)
     {
         PlayerInfo current = getCurrentPlayer(playerIp);
+        string previousScene = current.sceneName;
         current.sceneName = Encoding.UTF8.GetString(data);
 
         sendPlayerEnterScene(playerIp);
+        if (!string.IsNullOrEmpty(previousScene) && previousScene != current.sceneName)
+            RecalculateSceneHost(current.room, previousScene);
+        RecalculateSceneHost(current.room, current.sceneName);
     }
 
     private byte[] getScenePacket(PlayerInfo player)
@@ -333,9 +364,12 @@ public class Server
     private void receivePlayerLeaveScene(string playerIp, byte[] data)
     {
         PlayerInfo current = getCurrentPlayer(playerIp);
+        string leftScene = current.sceneName;
+        string room = current.room;
 
         sendPlayerLeaveScene(playerIp);
         current.sceneName = "";
+        RecalculateSceneHost(room, leftScene);
     }
 
     // Skin
@@ -494,18 +528,29 @@ public class Server
         byte protocol = data[idx++];
 
         // Ensure the protocol version matches
-        if (protocol != PROTOCOL_VERSION)
+        if (protocol != Protocol.VERSION)
         {
             Logger.Warn("Player connection rejected: Protocol version doesn't match");
             sendPlayerIntro(playerIp, RefusalType.Protocol);
             return;
         }
 
+        // Length prefixes are UTF-8 byte counts (protocol 14)
         byte roomLength = data[idx];
+        if (idx + 1 + roomLength > data.Length)
+        {
+            sendPlayerIntro(playerIp, RefusalType.Protocol);
+            return;
+        }
         string room = Encoding.UTF8.GetString(data, idx + 1, roomLength);
         idx += roomLength + 1;
 
         byte nameLength = data[idx];
+        if (idx + 1 + nameLength > data.Length)
+        {
+            sendPlayerIntro(playerIp, RefusalType.Protocol);
+            return;
+        }
         string name = Encoding.UTF8.GetString(data, idx + 1, nameLength);
         idx += nameLength + 1;
 
@@ -521,6 +566,11 @@ public class Server
         }
 
         byte passwordLength = data[idx];
+        if (idx + 1 + passwordLength > data.Length)
+        {
+            sendPlayerIntro(playerIp, RefusalType.Protocol);
+            return;
+        }
         string password = passwordLength == 0 ? null : Encoding.UTF8.GetString(data, idx + 1, passwordLength);
         idx += passwordLength + 1;
 
@@ -532,11 +582,16 @@ public class Server
             return;
         }
 
+        if (idx >= data.Length)
+        {
+            sendPlayerIntro(playerIp, RefusalType.Protocol);
+            return;
+        }
         byte team = data[idx];
 
         // Add new connected player
         Logger.Info("Player connection accepted");
-        PlayerInfo newPlayer = new PlayerInfo(name, team);
+        PlayerInfo newPlayer = new PlayerInfo(name, team, room);
         connectedPlayers.Add(playerIp, newPlayer);
 
         // First accepted connection becomes preferred enemy-AI host (server operator joins first)
@@ -771,17 +826,272 @@ public class Server
         SendPing(playerIp, time);
     }
 
-    // Enemy sync — scene-scoped relay (same interest filter as Position/Attack)
+    // Enemy sync — room+scene scoped, role-gated relay
 
-    private void ReceiveEnemyRelay(string playerIp, byte[] data, NetworkType type)
+    private static string SceneKey(string room, string scene)
+        => (room ?? string.Empty) + "|" + (scene ?? string.Empty);
+
+    private void RecalculateSceneHost(string room, string scene)
+    {
+        if (string.IsNullOrEmpty(scene))
+            return;
+
+        string key = SceneKey(room, scene);
+        var present = connectedPlayers.Values
+            .Where(p => p.sceneName == scene && (string.IsNullOrEmpty(room) || p.room == room))
+            .Select(p => p.name)
+            .ToList();
+
+        if (present.Count == 0)
+        {
+            _sceneHosts.Remove(key);
+            _sceneDeaths.Remove(key);
+            return;
+        }
+
+        string previousHost = _sceneHosts.TryGetValue(key, out SceneHostState existingHost)
+            ? existingHost.HostName
+            : string.Empty;
+
+        string resolved;
+        if (!string.IsNullOrEmpty(_sessionEnemyHostName) && present.Contains(_sessionEnemyHostName))
+            resolved = _sessionEnemyHostName;
+        else if (_sceneHosts.TryGetValue(key, out SceneHostState existing) && present.Contains(existing.HostName))
+            resolved = existing.HostName;
+        else
+            resolved = present[0];
+
+        uint term = 1;
+        if (_sceneHosts.TryGetValue(key, out SceneHostState prev))
+            term = prev.HostName == resolved ? prev.Term : prev.Term + 1;
+
+        bool hostChanged = previousHost != resolved;
+        _sceneHosts[key] = new SceneHostState { HostName = resolved, Term = term };
+        BroadcastSceneEnemyHost(room, scene, resolved, term);
+        Logger.Info($"Scene enemy host {key} → '{resolved}' term={term}");
+
+        // After host migration, replay persisted deaths so the new host Kill()s locals
+        if (hostChanged)
+            ReplaySceneDeaths(room, scene, resolved);
+    }
+
+    private void BroadcastSceneEnemyHost(string room, string scene, string hostName, uint term)
+    {
+        byte[] packet = EnemySyncCodec.BuildSceneEnemyHost(scene, term, hostName);
+        foreach (var kv in connectedPlayers)
+        {
+            PlayerInfo p = kv.Value;
+            if (p.sceneName != scene)
+                continue;
+            if (!string.IsNullOrEmpty(room) && p.room != room)
+                continue;
+            Send(kv.Key, packet, NetworkType.SceneEnemyHost);
+        }
+    }
+
+    private bool TryGetSceneHost(PlayerInfo player, out SceneHostState host)
+    {
+        host = default;
+        if (player == null || string.IsNullOrEmpty(player.sceneName))
+            return false;
+        return _sceneHosts.TryGetValue(SceneKey(player.room, player.sceneName), out host);
+    }
+
+    /// <summary>Authority traffic (snapshot/state/death/player-hit) — only elected scene host may send.</summary>
+    private void ReceiveEnemyAuthorityRelay(string playerIp, byte[] data, NetworkType type)
     {
         PlayerInfo current = getCurrentPlayer(playerIp);
-        byte[] packet = GetNamedPacket(current, data);
+        if (!TryGetSceneHost(current, out SceneHostState host) || current.name != host.HostName)
+        {
+            Logger.Warn($"Drop {type} from non-host '{current.name}' in {current.room}/{current.sceneName}");
+            return;
+        }
 
+        byte[] packet = GetNamedPacket(current, data);
         foreach (string ip in connectedPlayers.Keys)
         {
             if (playerIp != ip && current.isInSameScene(connectedPlayers[ip]))
                 Send(ip, packet, type);
+        }
+    }
+
+    /// <summary>Death relay + persist for host-migration replay.</summary>
+    private void ReceiveEnemyDeathRelay(string playerIp, byte[] data)
+    {
+        PlayerInfo current = getCurrentPlayer(playerIp);
+        if (!TryGetSceneHost(current, out SceneHostState host) || current.name != host.HostName)
+        {
+            Logger.Warn($"Drop EnemyDeath from non-host '{current.name}' in {current.room}/{current.sceneName}");
+            return;
+        }
+
+        StoreSceneDeath(current.room, current.sceneName, data);
+        byte[] packet = GetNamedPacket(current, data);
+        foreach (string ip in connectedPlayers.Keys)
+        {
+            if (playerIp != ip && current.isInSameScene(connectedPlayers[ip]))
+                Send(ip, packet, NetworkType.EnemyDeath);
+        }
+    }
+
+    private void StoreSceneDeath(string room, string scene, byte[] body)
+    {
+        if (body == null || body.Length < 18 || string.IsNullOrEmpty(scene))
+            return;
+
+        string key = SceneKey(room, scene);
+        // Authority header is 14 bytes; netId follows at offset 14
+        int netId = BitConverter.ToInt32(body, 14);
+
+        if (!_sceneDeaths.TryGetValue(key, out List<SceneDeathRecord> list))
+        {
+            list = new List<SceneDeathRecord>();
+            _sceneDeaths[key] = list;
+        }
+
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (list[i].NetId == netId)
+            {
+                list[i] = new SceneDeathRecord { NetId = netId, Body = (byte[])body.Clone() };
+                return;
+            }
+        }
+        list.Add(new SceneDeathRecord { NetId = netId, Body = (byte[])body.Clone() });
+    }
+
+    private void ReplaySceneDeaths(string room, string scene, string asHostName)
+    {
+        string key = SceneKey(room, scene);
+        if (!_sceneDeaths.TryGetValue(key, out List<SceneDeathRecord> list) || list.Count == 0)
+            return;
+
+        string senderName = string.IsNullOrEmpty(asHostName) ? "*" : asHostName;
+        Logger.Info($"Replaying {list.Count} scene death(s) for {key} as '{senderName}'");
+
+        foreach (SceneDeathRecord record in list)
+        {
+            List<byte> bytes = addPlayerNameToData(senderName);
+            bytes.AddRange(record.Body);
+            byte[] packet = bytes.ToArray();
+
+            foreach (var kv in connectedPlayers)
+            {
+                PlayerInfo p = kv.Value;
+                if (p.sceneName != scene)
+                    continue;
+                if (!string.IsNullOrEmpty(room) && p.room != room)
+                    continue;
+                Send(kv.Key, packet, NetworkType.EnemyDeath);
+            }
+        }
+    }
+
+    /// <summary>Damage commands — non-hosts send to host only; host may also broadcast if needed.</summary>
+    private void ReceiveEnemyDamageRelay(string playerIp, byte[] data)
+    {
+        PlayerInfo current = getCurrentPlayer(playerIp);
+        if (!TryGetSceneHost(current, out SceneHostState host))
+            return;
+
+        byte[] packet = GetNamedPacket(current, data);
+
+        // Deliver only to the elected scene host (never to other non-hosts)
+        foreach (var kv in connectedPlayers)
+        {
+            if (kv.Key == playerIp)
+                continue;
+            if (!current.isInSameScene(kv.Value))
+                continue;
+            if (kv.Value.name != host.HostName)
+                continue;
+            Send(kv.Key, packet, NetworkType.EnemyDamage);
+            return;
+        }
+    }
+
+    /// <summary>Sync requests go only to the elected scene host.</summary>
+    private void ReceiveEnemySyncRequestRelay(string playerIp, byte[] data)
+    {
+        PlayerInfo current = getCurrentPlayer(playerIp);
+        if (!TryGetSceneHost(current, out SceneHostState host))
+            return;
+        if (current.name == host.HostName)
+            return; // host doesn't need to sync from itself
+
+        byte[] packet = GetNamedPacket(current, data);
+        foreach (var kv in connectedPlayers)
+        {
+            if (kv.Value.name != host.HostName)
+                continue;
+            if (!current.isInSameScene(kv.Value))
+                continue;
+            Send(kv.Key, packet, NetworkType.EnemySyncRequest);
+            return;
+        }
+    }
+
+    /// <summary>Parry notifications — non-host → elected scene host only.</summary>
+    private void ReceiveEnemyParriedRelay(string playerIp, byte[] data)
+    {
+        PlayerInfo current = getCurrentPlayer(playerIp);
+        if (!TryGetSceneHost(current, out SceneHostState host))
+            return;
+        if (current.name == host.HostName)
+            return;
+
+        byte[] packet = GetNamedPacket(current, data);
+        foreach (var kv in connectedPlayers)
+        {
+            if (kv.Key == playerIp)
+                continue;
+            if (!current.isInSameScene(kv.Value))
+                continue;
+            if (kv.Value.name != host.HostName)
+                continue;
+            Send(kv.Key, packet, NetworkType.EnemyParried);
+            return;
+        }
+    }
+
+    /// <summary>Execution used — non-host → elected scene host only.</summary>
+    private void ReceiveEnemyExecutedRelay(string playerIp, byte[] data)
+    {
+        PlayerInfo current = getCurrentPlayer(playerIp);
+        if (!TryGetSceneHost(current, out SceneHostState host))
+            return;
+        if (current.name == host.HostName)
+            return;
+
+        byte[] packet = GetNamedPacket(current, data);
+        foreach (var kv in connectedPlayers)
+        {
+            if (kv.Key == playerIp)
+                continue;
+            if (!current.isInSameScene(kv.Value))
+                continue;
+            if (kv.Value.name != host.HostName)
+                continue;
+            Send(kv.Key, packet, NetworkType.EnemyExecuted);
+            return;
+        }
+    }
+
+    /// <summary>Execution animation — broadcast to same-scene players (not sender).</summary>
+    private void ReceivePlayerExecutionAnimRelay(string playerIp, byte[] data)
+    {
+        PlayerInfo current = getCurrentPlayer(playerIp);
+        if (current == null || string.IsNullOrEmpty(current.sceneName))
+            return;
+
+        byte[] packet = GetNamedPacket(current, data);
+        foreach (var kv in connectedPlayers)
+        {
+            if (kv.Key == playerIp)
+                continue;
+            if (!current.isInSameScene(kv.Value))
+                continue;
+            Send(kv.Key, packet, NetworkType.PlayerExecutionAnim);
         }
     }
 
@@ -791,6 +1101,4 @@ public class Server
         bytes.AddRange(body);
         return bytes.ToArray();
     }
-
-    private const byte PROTOCOL_VERSION = 12;
 }

@@ -1,6 +1,7 @@
 ﻿using Blasphemous.ModdingAPI;
 using Blasphemous.Multiplayer.Client.Data;
 using Framework.Managers;
+using System.Collections.Generic;
 using UnityEngine;
 
 
@@ -15,6 +16,7 @@ namespace Blasphemous.Multiplayer.Client.Players
         private readonly float positionCutoff = 0.03f;
         private readonly float totalTimeBeforeSendAnimation = 0.5f;
         private float currentTimeBeforeSendAnimation = 0;
+        private readonly HashSet<int> _loggedUnknownAnimHashes = new();
 
         public void Update()
         {
@@ -89,8 +91,10 @@ namespace Blasphemous.Multiplayer.Client.Players
                     }
                 }
 
-                // This animation could not be found
-                ModLog.Error("Current animation doesn't exist!");
+                // This animation could not be found — log hash once for future avatar coverage
+                int hash = state.shortNameHash;
+                if (_loggedUnknownAnimHashes.Add(hash))
+                    ModLog.Warn($"[EnemySync] unknown penitent anim hash={hash} time={state.normalizedTime:0.00}");
                 return 255;
             }
         }

@@ -3,6 +3,7 @@ using Blasphemous.ModdingAPI;
 using Blasphemous.Multiplayer.Client.PvP.Models;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 
 namespace Blasphemous.Multiplayer.Client
 {
@@ -21,6 +22,7 @@ namespace Blasphemous.Multiplayer.Client
                 { "connect", Obsolete },
                 { "disconnect", Obsolete },
                 { "players", Obsolete },
+                { "enemy", Enemy },
 #if DEBUG
                 { "damage", Damage },
 #endif
@@ -30,22 +32,56 @@ namespace Blasphemous.Multiplayer.Client
         private void Obsolete(string[] parameters)
         {
             Write("The multiplayer command has been removed.  Open the connection menu on the bottom of the screen.");
+            Write("Enemy sync test: multiplayer enemy hit [dmg] | enemy die | enemy ids");
         }
 
-//        private void Help(string[] parameters)
-//        {
-//            if (!ValidateParameterList(parameters, 0))
-//                return;
+        /// <summary>
+        /// Solo / co-op enemy sync harness:
+        ///   multiplayer enemy hit [amount]  — replay Damage(Hit) on nearest enemy (host path)
+        ///   multiplayer enemy die           — lethal Hit / soft death (non-host path)
+        ///   multiplayer enemy ids           — dump id table to console + BepInEx log
+        /// </summary>
+        private void Enemy(string[] parameters)
+        {
+            if (parameters == null || parameters.Length == 0)
+            {
+                Write("Usage: multiplayer enemy hit [dmg] | enemy die | enemy ids");
+                return;
+            }
 
-//            Write("Available MULTIPLAYER commands:");
-//            Write("multiplayer status: Display connection status");
-//            Write("multiplayer connect SERVER NAME [PASSWORD]: Connect to SERVER with player name as NAME with optional PASSWORD");
-//            Write("multiplayer disconnect: Disconnect from current server");
-//            Write("multiplayer players: List all connected players in the server");
-//#if DEBUG
-//            Write("multiplayer damage TYPE AMOUNT: Simulates receiving a pvp attack");
-//#endif
-//        }
+            var manager = Main.Multiplayer?.EnemyManager;
+            if (manager == null)
+            {
+                Write("EnemyManager not ready");
+                return;
+            }
+
+            string sub = parameters[0].ToLowerInvariant();
+            switch (sub)
+            {
+                case "hit":
+                {
+                    float amount = 25f;
+                    if (parameters.Length >= 2
+                        && float.TryParse(parameters[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed))
+                        amount = parsed;
+                    Write(manager.DebugFakeHit(amount));
+                    break;
+                }
+                case "die":
+                case "death":
+                    Write(manager.DebugFakeDeath());
+                    break;
+                case "ids":
+                case "id":
+                    manager.LogEnemyIdTable("console");
+                    Write("Enemy id table written to BepInEx log ([EnemySync] IdTable).");
+                    break;
+                default:
+                    Write($"Unknown enemy subcommand '{parameters[0]}'. Use hit | die | ids");
+                    break;
+            }
+        }
 
         private void Damage(string[] parameters)
         {

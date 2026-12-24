@@ -3,7 +3,9 @@ using Blasphemous.Multiplayer.Client.Enemies;
 using Blasphemous.Multiplayer.Client.Players;
 using Blasphemous.Multiplayer.Client.ProgressSync;
 using Blasphemous.Multiplayer.Client.PvP.Models;
+using Blasphemous.Multiplayer.Common;
 using Blasphemous.Multiplayer.Common.Enums;
+using Blasphemous.Multiplayer.Common.Networking;
 using Framework.Managers;
 using SimpleTCP;
 using System;
@@ -89,13 +91,7 @@ namespace Blasphemous.Multiplayer.Client.Network
         private void QueueMesssage(byte[] data, NetworkType type)
         {
             if (data == null || data.Length == 0 || _connectionStatus == ConnectionStatus.Disconnected) return;
-
-            List<byte> bytes = new();
-            bytes.AddRange(BitConverter.GetBytes((ushort)data.Length));
-            bytes.Add((byte)type);
-            bytes.AddRange(data);
-
-            sendingQueue.AddRange(bytes);
+            sendingQueue.AddRange(FrameCodec.Wrap((byte)type, data));
         }
 
         public void SendQueue()
@@ -131,52 +127,49 @@ namespace Blasphemous.Multiplayer.Client.Network
             {
                 if (receivingQueue.Count == 0) return;
 
-                int startIdx = 0;
-                while (startIdx < receivingQueue.Count - 3)
+                var frames = FrameCodec.Drain(receivingQueue, msg => ModLog.Error(msg));
+                foreach (var frame in frames)
                 {
-                    ushort length = BitConverter.ToUInt16(receivingQueue.GetRange(startIdx, 2).ToArray(), 0);
-                    byte type = receivingQueue[startIdx + 2];
-                    byte[] messageData = new byte[length];
-                    for (int i = 0; i < length; i++)
-                        messageData[i] = receivingQueue[startIdx + 3 + i];
-
-                    switch ((NetworkType)type)
+                    switch ((NetworkType)frame.Type)
                     {
-                        case NetworkType.Position: ReceivePosition(messageData); break;
-                        case NetworkType.Animation: ReceiveAnimation(messageData); break;
-                        case NetworkType.Direction: ReceiveDirection(messageData); break;
-                        case NetworkType.EnterScene: ReceiveEnterScene(messageData); break;
-                        case NetworkType.LeaveScene: ReceiveLeaveScene(messageData); break;
-                        case NetworkType.Skin: ReceiveSkin(messageData); break;
-                        case NetworkType.Team: ReceiveTeam(messageData); break;
-                        case NetworkType.Connection: ReceiveConnection(messageData); break;
-                        case NetworkType.Intro: ReceiveIntro(messageData); break;
-                        case NetworkType.Progress: ReceiveProgress(messageData); break;
-                        case NetworkType.Attack: ReceiveAttack(messageData); break;
-                        case NetworkType.Effect: ReceiveEffect(messageData); break;
-                        case NetworkType.Ping: ReceivePing(messageData); break;
-                        case NetworkType.EnemySnapshot: ReceiveEnemySnapshot(messageData); break;
-                        case NetworkType.EnemyState: ReceiveEnemyState(messageData); break;
-                        case NetworkType.EnemyDamage: ReceiveEnemyDamage(messageData); break;
-                        case NetworkType.EnemyDeath: ReceiveEnemyDeath(messageData); break;
-                        case NetworkType.EnemySyncRequest: ReceiveEnemySyncRequest(messageData); break;
-                        case NetworkType.EnemyPlayerHit: ReceiveEnemyPlayerHit(messageData); break;
-                        case NetworkType.SessionEnemyHost: ReceiveSessionEnemyHost(messageData); break;
+                        case NetworkType.Position: ReceivePosition(frame.Payload); break;
+                        case NetworkType.Animation: ReceiveAnimation(frame.Payload); break;
+                        case NetworkType.Direction: ReceiveDirection(frame.Payload); break;
+                        case NetworkType.EnterScene: ReceiveEnterScene(frame.Payload); break;
+                        case NetworkType.LeaveScene: ReceiveLeaveScene(frame.Payload); break;
+                        case NetworkType.Skin: ReceiveSkin(frame.Payload); break;
+                        case NetworkType.Team: ReceiveTeam(frame.Payload); break;
+                        case NetworkType.Connection: ReceiveConnection(frame.Payload); break;
+                        case NetworkType.Intro: ReceiveIntro(frame.Payload); break;
+                        case NetworkType.Progress: ReceiveProgress(frame.Payload); break;
+                        case NetworkType.Attack: ReceiveAttack(frame.Payload); break;
+                        case NetworkType.Effect: ReceiveEffect(frame.Payload); break;
+                        case NetworkType.Ping: ReceivePing(frame.Payload); break;
+                        case NetworkType.EnemySnapshot: ReceiveEnemySnapshot(frame.Payload); break;
+                        case NetworkType.EnemyState: ReceiveEnemyState(frame.Payload); break;
+                        case NetworkType.EnemyDamage: ReceiveEnemyDamage(frame.Payload); break;
+                        case NetworkType.EnemyDeath: ReceiveEnemyDeath(frame.Payload); break;
+                        case NetworkType.EnemySyncRequest: ReceiveEnemySyncRequest(frame.Payload); break;
+                        case NetworkType.EnemyPlayerHit: ReceiveEnemyPlayerHit(frame.Payload); break;
+                        case NetworkType.SessionEnemyHost: ReceiveSessionEnemyHost(frame.Payload); break;
+                        case NetworkType.SceneEnemyHost: ReceiveSceneEnemyHost(frame.Payload); break;
+                        case NetworkType.EnemyParried: ReceiveEnemyParried(frame.Payload); break;
+                        case NetworkType.EnemySyncDone: ReceiveEnemySyncDone(frame.Payload); break;
+                        case NetworkType.EnemyExecuted: ReceiveEnemyExecuted(frame.Payload); break;
+                        case NetworkType.PlayerExecutionAnim: ReceivePlayerExecutionAnim(frame.Payload); break;
                     }
-                    startIdx += 3 + length;
                 }
-                if (startIdx != receivingQueue.Count)
-                    ModLog.Error("Received data was formatted incorrectly");
-
-                receivingQueue.Clear();
             }
         }
 
         private int ExtractNameFromData(byte[] data, out string name)
         {
-            byte nameLength = data[0];
-            name = Encoding.UTF8.GetString(data, 1, nameLength);
-            return nameLength + 1;
+            if (!EnemySyncCodec.TryExtractName(data, out name, out int bodyIndex))
+            {
+                name = string.Empty;
+                return 0;
+            }
+            return bodyIndex;
         }
 
         // Position
@@ -354,22 +347,23 @@ namespace Blasphemous.Multiplayer.Client.Network
 
         public void SendIntro(string room, string player, string password, byte team)
         {
+            // Length prefixes are UTF-8 byte counts (protocol 14)
             var bytes = new List<byte>();
-            bytes.Add(PROTOCOL_VERSION);
-
-            bytes.Add((byte)room.Length);
-            bytes.AddRange(Encoding.UTF8.GetBytes(room));
-
-            bytes.Add((byte)player.Length);
-            bytes.AddRange(Encoding.UTF8.GetBytes(player));
-
-            bytes.Add((byte)password.Length);
-            if (password.Length > 0)
-                bytes.AddRange(Encoding.UTF8.GetBytes(password));
-
+            bytes.Add(Protocol.VERSION);
+            AppendLengthPrefixedUtf8(bytes, room);
+            AppendLengthPrefixedUtf8(bytes, player);
+            AppendLengthPrefixedUtf8(bytes, password);
             bytes.Add(team);
-
             QueueMesssage(bytes.ToArray(), NetworkType.Intro);
+        }
+
+        private static void AppendLengthPrefixedUtf8(List<byte> bytes, string value)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(value ?? string.Empty);
+            int len = utf8.Length > 255 ? 255 : utf8.Length;
+            bytes.Add((byte)len);
+            for (int i = 0; i < len; i++)
+                bytes.Add(utf8[i]);
         }
 
         private void ReceiveIntro(byte[] data)
@@ -509,99 +503,79 @@ namespace Blasphemous.Multiplayer.Client.Network
             Main.Multiplayer.PingManager.ReceivePing(time);
         }
 
-        // Enemy sync — payloads are name-prefixed by the server (same as Position/Attack)
+        // Enemy sync — protocol 16 bodies via EnemySyncCodec; name-prefixed by the server
 
-        public void SendEnemySnapshot(int netId, string enemyTypeId, Vector2 position, float life, bool alive, bool facingRight, int animHash, float animTime)
+        public void SendEnemySnapshot(int netId, string enemyTypeId, Vector2 position, float life, bool alive, bool facingRight, bool attacking, bool parryable, bool despawned, bool executable, int animHash, float animTime, float hostTime, int spawnKey, uint hostTerm, ushort generation, uint sequence, int sceneHash)
         {
-            QueueMesssage(BuildEnemyBody(netId, enemyTypeId, position, life, alive, facingRight, animHash, animTime, includeTypeId: true), NetworkType.EnemySnapshot);
+            QueueMesssage(EnemySyncCodec.BuildEnemyBody(
+                netId, enemyTypeId, position.x, position.y, life, alive, facingRight, attacking, parryable, despawned, executable,
+                animHash, animTime, hostTime, spawnKey, includeTypeId: true, sceneHash, hostTerm, generation, sequence), NetworkType.EnemySnapshot);
         }
 
         private void ReceiveEnemySnapshot(byte[] data)
         {
             int idx = ExtractNameFromData(data, out string sender);
-            ReadEnemyBody(data, idx, includeTypeId: true, out int netId, out string enemyTypeId, out Vector2 position, out float life, out bool alive, out bool facingRight, out int animHash, out float animTime);
-            Main.Multiplayer.EnemyManager.ReceiveSnapshot(sender, netId, enemyTypeId, position, life, alive, facingRight, animHash, animTime);
+            if (!EnemySyncCodec.TryReadEnemyBody(data, idx, includeTypeId: true,
+                    out int sceneHash, out uint hostTerm, out ushort generation, out uint sequence,
+                    out int netId, out string enemyTypeId, out float x, out float y, out float life,
+                    out bool alive, out bool facingRight, out bool attacking, out bool parryable, out bool despawned,
+                    out bool executable, out int animHash, out float animTime, out float hostTime, out int spawnKey))
+                return;
+            Main.Multiplayer.EnemyManager.ReceiveSnapshot(sender, netId, enemyTypeId, new Vector2(x, y), life, alive, facingRight, attacking, parryable, despawned, executable, animHash, animTime, hostTime, spawnKey, sceneHash, hostTerm, generation, sequence);
         }
 
-        public void SendEnemyState(int netId, Vector2 position, float life, bool alive, bool facingRight, int animHash, float animTime)
+        public void SendEnemyState(int netId, Vector2 position, float life, bool alive, bool facingRight, bool attacking, bool parryable, bool despawned, bool executable, int animHash, float animTime, float hostTime, int spawnKey, uint hostTerm, ushort generation, uint sequence, int sceneHash)
         {
-            QueueMesssage(BuildEnemyBody(netId, null, position, life, alive, facingRight, animHash, animTime, includeTypeId: false), NetworkType.EnemyState);
+            QueueMesssage(EnemySyncCodec.BuildEnemyBody(
+                netId, null, position.x, position.y, life, alive, facingRight, attacking, parryable, despawned, executable,
+                animHash, animTime, hostTime, spawnKey, includeTypeId: false, sceneHash, hostTerm, generation, sequence), NetworkType.EnemyState);
         }
 
         private void ReceiveEnemyState(byte[] data)
         {
             int idx = ExtractNameFromData(data, out string sender);
-            ReadEnemyBody(data, idx, includeTypeId: false, out int netId, out _, out Vector2 position, out float life, out bool alive, out bool facingRight, out int animHash, out float animTime);
-            Main.Multiplayer.EnemyManager.ReceiveState(sender, netId, position, life, alive, facingRight, animHash, animTime);
+            if (!EnemySyncCodec.TryReadEnemyBody(data, idx, includeTypeId: false,
+                    out int sceneHash, out uint hostTerm, out ushort generation, out uint sequence,
+                    out int netId, out _, out float x, out float y, out float life,
+                    out bool alive, out bool facingRight, out bool attacking, out bool parryable, out bool despawned,
+                    out bool executable, out int animHash, out float animTime, out float hostTime, out int spawnKey))
+                return;
+            Main.Multiplayer.EnemyManager.ReceiveState(sender, netId, new Vector2(x, y), life, alive, facingRight, attacking, parryable, despawned, executable, animHash, animTime, hostTime, spawnKey, sceneHash, hostTerm, generation, sequence);
         }
 
-        public void SendEnemyDamage(int netId, float amount, Vector2 hitPos, string enemyTypeId)
+        public void SendEnemyDamage(int netId, float amount, Vector2 hitPos, string enemyTypeId, byte damageType, byte damageElement, float force, uint attackInstanceId, EnemyHitFlags hitFlags, uint hostTerm, ushort generation, int sceneHash)
         {
-            List<byte> bytes = new();
-            bytes.AddRange(BitConverter.GetBytes(netId));
-            bytes.AddRange(BitConverter.GetBytes(amount));
-            bytes.AddRange(BitConverter.GetBytes(hitPos.x));
-            bytes.AddRange(BitConverter.GetBytes(hitPos.y));
-            byte[] typeBytes = Encoding.UTF8.GetBytes(enemyTypeId ?? string.Empty);
-            bytes.Add((byte)typeBytes.Length);
-            bytes.AddRange(typeBytes);
-            QueueMesssage(bytes.ToArray(), NetworkType.EnemyDamage);
+            QueueMesssage(EnemySyncCodec.BuildDamage(
+                netId, amount, hitPos.x, hitPos.y, damageType, damageElement, force,
+                attackInstanceId, hitFlags, enemyTypeId, sceneHash, hostTerm, generation), NetworkType.EnemyDamage);
         }
 
         private void ReceiveEnemyDamage(byte[] data)
         {
             int startIdx = ExtractNameFromData(data, out string attackerName);
-            int netId = BitConverter.ToInt32(data, startIdx);
-            float amount = BitConverter.ToSingle(data, startIdx + 4);
-            Vector2 hitPos = Vector2.zero;
-            string enemyTypeId = string.Empty;
-            if (data.Length >= startIdx + 16)
-            {
-                hitPos = new Vector2(
-                    BitConverter.ToSingle(data, startIdx + 8),
-                    BitConverter.ToSingle(data, startIdx + 12));
-            }
-            // Protocol 7+: enemy type id for remap
-            if (data.Length > startIdx + 16)
-            {
-                byte typeLen = data[startIdx + 16];
-                if (typeLen > 0 && startIdx + 17 + typeLen <= data.Length)
-                    enemyTypeId = Encoding.UTF8.GetString(data, startIdx + 17, typeLen);
-            }
-            Main.Multiplayer.EnemyManager.ReceiveDamage(netId, amount, attackerName, hitPos, enemyTypeId);
+            if (!EnemySyncCodec.TryReadDamage(data, startIdx,
+                    out int sceneHash, out uint hostTerm, out ushort generation,
+                    out int netId, out float amount, out float hitX, out float hitY,
+                    out byte damageType, out byte damageElement, out float force,
+                    out uint attackInstanceId, out EnemyHitFlags hitFlags, out string enemyTypeId))
+                return;
+            Main.Multiplayer.EnemyManager.ReceiveDamage(netId, amount, attackerName, new Vector2(hitX, hitY), enemyTypeId, damageType, damageElement, force, attackInstanceId, hitFlags, sceneHash, hostTerm, generation);
         }
 
-        public void SendEnemyDeath(int netId, Vector2 deathPos, string enemyTypeId)
+        public void SendEnemyDeath(int netId, Vector2 deathPos, string enemyTypeId, int spawnKey, uint hostTerm, ushort generation, uint sequence, int sceneHash)
         {
-            List<byte> bytes = new();
-            bytes.AddRange(BitConverter.GetBytes(netId));
-            bytes.AddRange(BitConverter.GetBytes(deathPos.x));
-            bytes.AddRange(BitConverter.GetBytes(deathPos.y));
-            byte[] typeBytes = Encoding.UTF8.GetBytes(enemyTypeId ?? string.Empty);
-            bytes.Add((byte)typeBytes.Length);
-            bytes.AddRange(typeBytes);
-            QueueMesssage(bytes.ToArray(), NetworkType.EnemyDeath);
+            QueueMesssage(EnemySyncCodec.BuildDeath(
+                netId, deathPos.x, deathPos.y, enemyTypeId, spawnKey, sceneHash, hostTerm, generation, sequence), NetworkType.EnemyDeath);
         }
 
         private void ReceiveEnemyDeath(byte[] data)
         {
             int startIdx = ExtractNameFromData(data, out string sender);
-            int netId = BitConverter.ToInt32(data, startIdx);
-            Vector2 deathPos = Vector2.zero;
-            string enemyTypeId = string.Empty;
-            if (data.Length >= startIdx + 12)
-            {
-                deathPos = new Vector2(
-                    BitConverter.ToSingle(data, startIdx + 4),
-                    BitConverter.ToSingle(data, startIdx + 8));
-            }
-            if (data.Length > startIdx + 12)
-            {
-                byte typeLen = data[startIdx + 12];
-                if (typeLen > 0 && startIdx + 13 + typeLen <= data.Length)
-                    enemyTypeId = Encoding.UTF8.GetString(data, startIdx + 13, typeLen);
-            }
-            Main.Multiplayer.EnemyManager.ReceiveDeath(sender, netId, deathPos, enemyTypeId);
+            if (!EnemySyncCodec.TryReadDeath(data, startIdx,
+                    out int sceneHash, out uint hostTerm, out ushort generation, out uint sequence,
+                    out int netId, out float x, out float y, out int spawnKey, out string enemyTypeId))
+                return;
+            Main.Multiplayer.EnemyManager.ReceiveDeath(sender, netId, new Vector2(x, y), enemyTypeId, spawnKey, sceneHash, hostTerm, generation, sequence);
         }
 
         public void SendEnemySyncRequest()
@@ -611,87 +585,91 @@ namespace Blasphemous.Multiplayer.Client.Network
 
         private void ReceiveEnemySyncRequest(byte[] data)
         {
-            int startIdx = ExtractNameFromData(data, out string requester);
+            ExtractNameFromData(data, out string requester);
             Main.Multiplayer.EnemyManager.ReceiveSyncRequest(requester);
         }
 
-        public void SendEnemyPlayerHit(string receiverName, float damageAmount)
+        public void SendEnemyPlayerHit(string receiverName, float damageAmount, int enemyNetId, byte damageType, byte damageElement, float force, uint attackInstanceId, Vector2 direction, EnemyHitFlags hitFlags, uint hostTerm, int sceneHash)
         {
-            byte[] nameBytes = Encoding.UTF8.GetBytes(receiverName ?? string.Empty);
-            List<byte> bytes = new();
-            bytes.Add((byte)nameBytes.Length);
-            bytes.AddRange(nameBytes);
-            bytes.AddRange(BitConverter.GetBytes(damageAmount));
-            QueueMesssage(bytes.ToArray(), NetworkType.EnemyPlayerHit);
+            QueueMesssage(EnemySyncCodec.BuildPlayerHit(
+                receiverName, damageAmount, enemyNetId, damageType, damageElement, force,
+                attackInstanceId, direction.x, direction.y, hitFlags, sceneHash, hostTerm), NetworkType.EnemyPlayerHit);
         }
 
         private void ReceiveEnemyPlayerHit(byte[] data)
         {
             int idx = ExtractNameFromData(data, out string sender);
-            byte nameLen = data[idx];
-            string receiver = Encoding.UTF8.GetString(data, idx + 1, nameLen);
-            float amount = BitConverter.ToSingle(data, idx + 1 + nameLen);
-            Main.Multiplayer.EnemyManager.ReceiveEnemyPlayerHit(sender, receiver, amount);
+            if (!EnemySyncCodec.TryReadPlayerHit(data, idx,
+                    out int sceneHash, out uint hostTerm, out string receiver,
+                    out float amount, out int enemyNetId, out byte damageType, out byte damageElement,
+                    out float force, out uint attackInstanceId, out float dirX, out float dirY,
+                    out EnemyHitFlags hitFlags))
+                return;
+            Main.Multiplayer.EnemyManager.ReceiveEnemyPlayerHit(sender, receiver, amount, enemyNetId, damageType, damageElement, force, attackInstanceId, new Vector2(dirX, dirY), hitFlags, sceneHash, hostTerm);
         }
 
-        private static byte[] BuildEnemyBody(int netId, string enemyTypeId, Vector2 position, float life, bool alive, bool facingRight, int animHash, float animTime, bool includeTypeId)
+        public void SendEnemyParried(int netId, uint hostTerm, int sceneHash)
         {
-            EnemySyncFlags flags = EnemySyncFlags.None;
-            if (alive) flags |= EnemySyncFlags.Alive;
-            if (facingRight) flags |= EnemySyncFlags.FacingRight;
-
-            List<byte> bytes = new();
-            bytes.AddRange(BitConverter.GetBytes(netId));
-            bytes.Add((byte)flags);
-            bytes.AddRange(BitConverter.GetBytes(position.x));
-            bytes.AddRange(BitConverter.GetBytes(position.y));
-            bytes.AddRange(BitConverter.GetBytes(life));
-            bytes.AddRange(BitConverter.GetBytes(animHash));
-            bytes.AddRange(BitConverter.GetBytes(animTime));
-
-            if (includeTypeId)
-            {
-                byte[] idBytes = Encoding.UTF8.GetBytes(enemyTypeId ?? string.Empty);
-                bytes.Add((byte)idBytes.Length);
-                bytes.AddRange(idBytes);
-            }
-
-            return bytes.ToArray();
+            QueueMesssage(EnemySyncCodec.BuildEnemyParried(netId, sceneHash, hostTerm), NetworkType.EnemyParried);
         }
 
-        private static void ReadEnemyBody(byte[] data, int idx, bool includeTypeId, out int netId, out string enemyTypeId, out Vector2 position, out float life, out bool alive, out bool facingRight, out int animHash, out float animTime)
+        private void ReceiveEnemyParried(byte[] data)
         {
-            netId = BitConverter.ToInt32(data, idx);
-            EnemySyncFlags flags = (EnemySyncFlags)data[idx + 4];
-            alive = (flags & EnemySyncFlags.Alive) != 0;
-            facingRight = (flags & EnemySyncFlags.FacingRight) != 0;
-            position = new Vector2(BitConverter.ToSingle(data, idx + 5), BitConverter.ToSingle(data, idx + 9));
-            life = BitConverter.ToSingle(data, idx + 13);
-            animHash = 0;
-            animTime = 0f;
-            // Protocol 9+: anim hash after life
-            if (data.Length >= idx + 21)
-                animHash = BitConverter.ToInt32(data, idx + 17);
-            // Protocol 11+: normalized anim time after hash
-            if (data.Length >= idx + 25)
-                animTime = BitConverter.ToSingle(data, idx + 21);
-            enemyTypeId = string.Empty;
-            if (includeTypeId)
-            {
-                int typeAt = data.Length >= idx + 25 ? idx + 25 : idx + 21;
-                if (data.Length > typeAt)
-                {
-                    byte typeLen = data[typeAt];
-                    if (typeLen > 0 && typeAt + 1 + typeLen <= data.Length)
-                        enemyTypeId = Encoding.UTF8.GetString(data, typeAt + 1, typeLen);
-                }
-            }
+            int idx = ExtractNameFromData(data, out string sender);
+            if (!EnemySyncCodec.TryReadEnemyParried(data, idx, out int sceneHash, out uint hostTerm, out int netId))
+                return;
+            Main.Multiplayer.EnemyManager.ReceiveEnemyParried(sender, netId, sceneHash, hostTerm);
+        }
+
+        public void SendEnemySyncDone(int liveCount, uint hostTerm, int sceneHash)
+        {
+            QueueMesssage(EnemySyncCodec.BuildEnemySyncDone(liveCount, sceneHash, hostTerm), NetworkType.EnemySyncDone);
+        }
+
+        private void ReceiveEnemySyncDone(byte[] data)
+        {
+            int idx = ExtractNameFromData(data, out string sender);
+            if (!EnemySyncCodec.TryReadEnemySyncDone(data, idx, out int sceneHash, out uint hostTerm, out int liveCount))
+                return;
+            Main.Multiplayer.EnemyManager.ReceiveEnemySyncDone(sender, liveCount, sceneHash, hostTerm);
+        }
+
+        public void SendEnemyExecuted(int netId, uint hostTerm, int sceneHash)
+        {
+            QueueMesssage(EnemySyncCodec.BuildEnemyExecuted(netId, sceneHash, hostTerm), NetworkType.EnemyExecuted);
+        }
+
+        private void ReceiveEnemyExecuted(byte[] data)
+        {
+            int idx = ExtractNameFromData(data, out string sender);
+            if (!EnemySyncCodec.TryReadEnemyExecuted(data, idx, out int sceneHash, out uint hostTerm, out int netId))
+                return;
+            Main.Multiplayer.EnemyManager.ReceiveEnemyExecuted(sender, netId, sceneHash, hostTerm);
+        }
+
+        public void SendPlayerExecutionAnim(int netId, int stateHash, float normalizedTime, uint hostTerm, int sceneHash)
+        {
+            QueueMesssage(EnemySyncCodec.BuildPlayerExecutionAnim(netId, stateHash, normalizedTime, sceneHash, hostTerm), NetworkType.PlayerExecutionAnim);
+        }
+
+        private void ReceivePlayerExecutionAnim(byte[] data)
+        {
+            int idx = ExtractNameFromData(data, out string sender);
+            if (!EnemySyncCodec.TryReadPlayerExecutionAnim(data, idx, out int sceneHash, out uint hostTerm, out int netId, out int stateHash, out float normalizedTime))
+                return;
+            Main.Multiplayer.EnemyManager.ReceivePlayerExecutionAnim(sender, netId, stateHash, normalizedTime, sceneHash, hostTerm);
+        }
+
+        private void ReceiveSceneEnemyHost(byte[] data)
+        {
+            if (!EnemySyncCodec.TryReadSceneEnemyHost(data, 0, out string scene, out uint hostTerm, out string hostName))
+                return;
+            ModLog.Info($"[EnemySync] Scene host for '{scene}' → '{hostName}' term={hostTerm}");
+            Main.Multiplayer.EnemyManager?.ReceiveSceneHost(scene, hostName, hostTerm);
         }
 
         // Maybe replace name with entire ConnectInfo
         public delegate void ConnectDelegate(bool success, RefusalType refusal);
         public event ConnectDelegate OnConnect;
-
-        private const byte PROTOCOL_VERSION = 12;
     }
 }

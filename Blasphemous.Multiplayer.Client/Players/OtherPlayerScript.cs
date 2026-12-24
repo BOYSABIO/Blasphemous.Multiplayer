@@ -24,6 +24,17 @@ namespace Blasphemous.Multiplayer.Client.Players
 
         public bool IsFacingRight => CharacterRenderer != null && !CharacterRenderer.flipX;
 
+        /// <summary>Latched until an explicit alive/respawn animation arrives.</summary>
+        public bool IsDead => playerDead;
+
+        private Vector2 _positionTarget;
+        private bool _hasPositionTarget;
+        private bool _snapNextPosition;
+        private const float PositionSmooth = 20f;
+        private const float PositionSnapDistance = 3f;
+        private int _executionNetId;
+        private bool _playingExecution;
+
         // Adds necessary components & initializes them
         public void SetupPlayer(PlayerStatus status)
         {
@@ -80,8 +91,86 @@ namespace Blasphemous.Multiplayer.Client.Players
         {
             set
             {
-                transform.position = value;
+                _positionTarget = value;
+                if (!_hasPositionTarget || _snapNextPosition
+                    || Vector2.Distance(transform.position, value) > PositionSnapDistance)
+                {
+                    transform.position = value;
+                    _snapNextPosition = false;
+                }
+                _hasPositionTarget = true;
             }
+        }
+
+        /// <summary>Force next position update to teleport (scene entry / teleport).</summary>
+        public void SnapPosition(Vector2 position)
+        {
+            _snapNextPosition = true;
+            CurrentPosition = position;
+        }
+
+        /// <summary>
+        /// Observer playback of a remote player's execution using the local prompt's
+        /// interactor controller (same pattern as PrieDieu / Door specials).
+        /// </summary>
+        public void PlayExecutionAnimation(int netId, int stateHash, float normalizedTime)
+        {
+            if (CharacterAnim == null || stateHash == 0)
+                return;
+
+            Execution prompt = FindNearbyExecutionPrompt(netId);
+            if (prompt != null)
+            {
+                Animator interactor = null;
+                foreach (Transform child in prompt.transform)
+                {
+                    if (child != null && child.name.ToLower().Contains("interactor"))
+                    {
+                        interactor = child.GetComponent<Animator>();
+                        break;
+                    }
+                }
+                if (interactor != null && interactor.runtimeAnimatorController != null)
+                {
+                    CharacterAnim.runtimeAnimatorController = interactor.runtimeAnimatorController;
+                    // Hide the local prompt sprite so we don't see a double execution body
+                    var srs = prompt.GetComponentsInChildren<SpriteRenderer>(true);
+                    for (int i = 0; i < srs.Length; i++)
+                    {
+                        if (srs[i] != null)
+                            srs[i].enabled = false;
+                    }
+                }
+            }
+
+            CharacterAnim.Play(stateHash, 0, Mathf.Clamp01(normalizedTime % 1f));
+            CharacterAnim.Update(0f);
+            _playingExecution = true;
+            _executionNetId = netId;
+            if (playerStatus != null)
+                playerStatus.SpecialAnimation = 252; // reserved execution special
+        }
+
+        private Execution FindNearbyExecutionPrompt(int netId)
+        {
+            Execution[] all = FindObjectsOfType<Execution>();
+            if (all == null || all.Length == 0)
+                return null;
+            Vector3 from = transform.position;
+            Execution best = null;
+            float bestDist = 8f;
+            for (int i = 0; i < all.Length; i++)
+            {
+                if (all[i] == null)
+                    continue;
+                float d = Vector3.Distance(all[i].transform.position, from);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    best = all[i];
+                }
+            }
+            return best;
         }
 
         public byte CurrentAnimation
@@ -97,11 +186,13 @@ namespace Blasphemous.Multiplayer.Client.Players
                 if (value < 240)
                 {
                     // Regular animation
-                    if (playerStatus.SpecialAnimation > 0)
+                    if (playerStatus.SpecialAnimation > 0 || _playingExecution)
                     {
                         // Change back to regular animations
                         CharacterAnim.runtimeAnimatorController = UnityReferences.PlayerAnimator;
                         playerStatus.SpecialAnimation = 0;
+                        _playingExecution = false;
+                        _executionNetId = 0;
                     }
                     CharacterAnim.SetBool("IS_CROUCH", false);
 
@@ -248,25 +339,59 @@ namespace Blasphemous.Multiplayer.Client.Players
             CurrentAnimation = 0;
         }
 
-        // Check if death animation is playing
+        // Latch death until an explicit non-death animation arrives (respawn/alive).
         private void Update()
         {
+            if (_hasPositionTarget && !playerDead)
+            {
+                Vector2 cur = transform.position;
+                float dist = Vector2.Distance(cur, _positionTarget);
+                if (dist > PositionSnapDistance)
+                {
+                    transform.position = _positionTarget;
+                }
+                else if (dist > 0.001f)
+                {
+                    float t = 1f - Mathf.Exp(-PositionSmooth * Time.deltaTime);
+                    Vector2 next = Vector2.Lerp(cur, _positionTarget, t);
+                    transform.position = new Vector3(next.x, next.y, transform.position.z);
+                }
+            }
+
+            if (CharacterAnim == null)
+                return;
+
             AnimatorStateInfo state = CharacterAnim.GetCurrentAnimatorStateInfo(0);
-            if (!playerDead && state.normalizedTime >= 0.95f && (state.IsName("Death") || state.IsName("Death Spike") || state.IsName("Death Fall") || state.IsName("Grounding Over")))
+            bool deathClip = state.IsName("Death") || state.IsName("Death Spike")
+                || state.IsName("Death Fall") || state.IsName("Grounding Over");
+
+            if (!playerDead && deathClip && state.normalizedTime >= 0.95f)
             {
                 SetDeathStatus(true);
                 playerDead = true;
+                return;
             }
-            else
+
+            // Explicitly clear death only when a living locomotion/action clip plays
+            if (playerDead && !deathClip && state.normalizedTime > 0f
+                && (state.IsName("Idle") || state.IsName("Run") || state.IsName("Jump")
+                    || state.IsName("Fall") || state.IsName("Landing")))
             {
                 playerDead = false;
+                SetDeathStatus(false);
             }
         }
 
         private void SetDeathStatus(bool dead)
         {
-            CharacterAnim.enabled = !dead;
-            OtherPlayerAttack.SetHitboxStatus(!dead);
+            if (CharacterAnim != null)
+                CharacterAnim.enabled = !dead;
+            OtherPlayerAttack?.SetHitboxStatus(!dead);
+
+            // Disable enemy-interaction hurtbox while dead so AI stops contacting the corpse
+            BoxCollider2D hurt = GetComponent<BoxCollider2D>();
+            if (hurt != null)
+                hurt.enabled = !dead;
         }
 
         // Finish a special animation when the event is received
@@ -290,7 +415,8 @@ namespace Blasphemous.Multiplayer.Client.Players
             {
                 if (playerDead)
                     return;
-                Main.Multiplayer.EnemyManager?.NotifyRemotePlayerHitByEnemy(playerStatus.Name, hit.DamageAmount);
+                Main.Multiplayer.EnemyManager?.NotifyRemotePlayerHitByEnemy(
+                    playerStatus.Name, hit.DamageAmount, enemyAttacker, hit);
                 return;
             }
 

@@ -401,3 +401,6 @@ FodyWeavers.xsd
 tools/**/bin/
 tools/**/obj/
 
+
+# packaged releases
+dist/
